@@ -1,44 +1,59 @@
 import runpod
 import torch
+import os
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-MODEL_NAME = "defog/sqlcoder-7b-2"
+# =========================
+# ⚙️ CONFIG
+# =========================
+MODEL_NAME = "defog/sqlcoder-3b"   # ✅ smaller & faster
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
-print("Loading tokenizer...")
-tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
+# Set cache dir
+os.environ["HF_HOME"] = "/app/hf_cache"
 
-print("Loading model...")
-model = AutoModelForCausalLM.from_pretrained(
-    MODEL_NAME,
-    torch_dtype=torch.float16 if torch.cuda.is_available() else torch.float32,
-    device_map="auto"
-)
-
-model.eval()
-print("Model loaded successfully.")
+# Global variables (lazy load)
+model = None
+tokenizer = None
 
 
-# =========================================================
-# 🧠 PROMPT FORMATTER (SQLCODER STYLE)
-# =========================================================
+# =========================
+# 🚀 LOAD MODEL (ONLY ONCE)
+# =========================
+def load_model():
+    global model, tokenizer
+
+    if model is None or tokenizer is None:
+        print("🔄 Loading model... (first time only)")
+
+        tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
+
+        model = AutoModelForCausalLM.from_pretrained(
+            MODEL_NAME,
+            torch_dtype=torch.float16 if DEVICE == "cuda" else torch.float32
+        ).to(DEVICE)
+
+        model.eval()
+        print("✅ Model loaded!")
+
+    return model, tokenizer
+
+
+# =========================
+# 🧠 PROMPT BUILDER
+# =========================
 def build_prompt(user_query, schema):
     return f"""
 You are an expert PostgreSQL SQL generator.
-
-Given the database schema below, generate a SQL query.
 
 ### DATABASE SCHEMA:
 {schema}
 
 ### INSTRUCTIONS:
 - ONLY generate SELECT queries
-- DO NOT use INSERT, UPDATE, DELETE, DROP
 - Use LIMIT 50
-- Use proper JOINs if multiple tables are needed
-- Use relationships correctly
-- Use lowercase table and column names
-- Use aliases (a, b, c)
+- Use proper joins
+- Use lowercase
 
 ### QUESTION:
 {user_query}
@@ -47,9 +62,9 @@ Given the database schema below, generate a SQL query.
 """
 
 
-# =========================================================
-# 🚀 HANDLER
-# =========================================================
+# =========================
+# 🔥 HANDLER
+# =========================
 def handler(event):
     try:
         data = event.get("input", {})
@@ -61,14 +76,14 @@ def handler(event):
             return {"error": "Empty query"}
 
         if not schema:
-            return {"error": "Schema is required"}
+            return {"error": "Schema required"}
+
+        # 🔥 Load model lazily
+        model, tokenizer = load_model()
 
         prompt = build_prompt(user_query, schema)
 
-        inputs = tokenizer(
-            prompt,
-            return_tensors="pt"
-        ).to(DEVICE)
+        inputs = tokenizer(prompt, return_tensors="pt").to(DEVICE)
 
         with torch.no_grad():
             outputs = model.generate(
@@ -76,22 +91,13 @@ def handler(event):
                 max_new_tokens=200,
                 temperature=0,
                 do_sample=False,
-                eos_token_id=tokenizer.eos_token_id,
                 pad_token_id=tokenizer.eos_token_id
             )
 
-        generated = tokenizer.decode(
-            outputs[0],
-            skip_special_tokens=True
-        )
+        generated = tokenizer.decode(outputs[0], skip_special_tokens=True)
 
-        # Extract SQL safely
-        if "### SQL:" in generated:
-            sql = generated.split("### SQL:")[-1].strip()
-        else:
-            sql = generated.strip()
-
-        # Clean unwanted text
+        # Extract SQL
+        sql = generated.split("### SQL:")[-1].strip()
         sql = sql.replace("```sql", "").replace("```", "").strip()
 
         return {"sql": sql}
@@ -100,4 +106,7 @@ def handler(event):
         return {"error": str(e)}
 
 
+# =========================
+# ▶️ START
+# =========================
 runpod.serverless.start({"handler": handler})
