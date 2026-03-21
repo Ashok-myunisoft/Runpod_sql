@@ -4,39 +4,30 @@ import os
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 # =========================
-# ⚙️ CONFIG
+# CONFIG
 # =========================
-MODEL_NAME = "NumbersStation/nsql-llama-2-7B"
+MODEL_NAME = "mistralai/Mistral-7B-Instruct-v0.1"
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
-# HuggingFace cache
 os.environ["HF_HOME"] = "/app/hf_cache"
 
-# HuggingFace token (from RunPod Secrets)
-HF_TOKEN = os.environ.get("HF_TOKEN")
-
-# Global model (lazy load)
 model = None
 tokenizer = None
 
 
 # =========================
-# 🚀 LOAD MODEL (ONLY ONCE)
+# LOAD MODEL (LAZY)
 # =========================
 def load_model():
     global model, tokenizer
 
-    if model is None or tokenizer is None:
-        print("🔄 Loading NSQL model...")
+    if model is None:
+        print("🔄 Loading Mistral model...")
 
-        tokenizer = AutoTokenizer.from_pretrained(
-            MODEL_NAME,
-            token=HF_TOKEN
-        )
+        tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
 
         model = AutoModelForCausalLM.from_pretrained(
             MODEL_NAME,
-            token=HF_TOKEN,
             torch_dtype=torch.float16 if DEVICE == "cuda" else torch.float32
         ).to(DEVICE)
 
@@ -47,17 +38,32 @@ def load_model():
 
 
 # =========================
-# 🧠 PROMPT BUILDER (NSQL STYLE)
+# PROMPT (IMPORTANT)
 # =========================
 def build_prompt(query, schema):
-    return f"""{schema}
+    return f"""
+You are an expert PostgreSQL SQL generator.
 
--- question: {query}
-SELECT"""
+Generate ONLY a valid SQL SELECT query.
+
+Schema:
+{schema}
+
+Question:
+{query}
+
+Rules:
+- Only SELECT queries
+- Use LIMIT 50
+- Use proper JOINs
+- No explanation
+
+SQL:
+"""
 
 
 # =========================
-# 🔥 HANDLER
+# HANDLER
 # =========================
 def handler(event):
     try:
@@ -66,17 +72,13 @@ def handler(event):
         query = data.get("query", "").strip()
         schema = data.get("schema", "").strip()
 
-        if not query:
-            return {"error": "Query is required"}
+        if not query or not schema:
+            return {"error": "query and schema required"}
 
-        if not schema:
-            return {"error": "Schema is required"}
-
-        # 🚨 Prevent large input crash
+        # 🔥 Prevent large schema crash
         if len(schema) > 2000:
-            return {"error": "Schema too large. Reduce schema size."}
+            return {"error": "Schema too large. Use filtered schema (RAG)."}
 
-        # Load model lazily
         model, tokenizer = load_model()
 
         prompt = build_prompt(query, schema)
@@ -91,32 +93,29 @@ def handler(event):
         with torch.inference_mode():
             outputs = model.generate(
                 **inputs,
-                max_new_tokens=80,        # 🔥 reduced for stability
+                max_new_tokens=120,
                 temperature=0,
                 do_sample=False,
-                use_cache=True,
                 pad_token_id=tokenizer.eos_token_id
             )
 
-        generated = tokenizer.decode(
-            outputs[0],
-            skip_special_tokens=True
-        )
+        result = tokenizer.decode(outputs[0], skip_special_tokens=True)
 
-        # Extract SQL safely
-        if "SELECT" in generated:
-            sql = "SELECT " + generated.split("SELECT", 1)[1].strip()
+        # Extract SQL
+        if "SQL:" in result:
+            sql = result.split("SQL:")[-1].strip()
         else:
-            sql = generated.strip()
+            sql = result.strip()
+
+        sql = sql.replace("```sql", "").replace("```", "").strip()
 
         return {"sql": sql}
 
     except Exception as e:
-        print("❌ Error:", str(e))
         return {"error": str(e)}
 
 
 # =========================
-# ▶️ START
+# START
 # =========================
 runpod.serverless.start({"handler": handler})
