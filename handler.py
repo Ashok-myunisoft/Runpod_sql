@@ -12,10 +12,10 @@ DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 # HuggingFace cache
 os.environ["HF_HOME"] = "/app/hf_cache"
 
-# 🔐 Get token from RunPod Secrets
+# HuggingFace token (from RunPod Secrets)
 HF_TOKEN = os.environ.get("HF_TOKEN")
 
-# Global variables (lazy load)
+# Global model (lazy load)
 model = None
 tokenizer = None
 
@@ -49,10 +49,10 @@ def load_model():
 # =========================
 # 🧠 PROMPT BUILDER (NSQL STYLE)
 # =========================
-def build_prompt(user_query, schema):
+def build_prompt(query, schema):
     return f"""{schema}
 
--- question: {user_query}
+-- question: {query}
 SELECT"""
 
 
@@ -63,32 +63,45 @@ def handler(event):
     try:
         data = event.get("input", {})
 
-        user_query = data.get("query", "").strip()
+        query = data.get("query", "").strip()
         schema = data.get("schema", "").strip()
 
-        if not user_query:
-            return {"error": "Empty query"}
+        if not query:
+            return {"error": "Query is required"}
 
         if not schema:
-            return {"error": "Schema required"}
+            return {"error": "Schema is required"}
+
+        # 🚨 Prevent large input crash
+        if len(schema) > 2000:
+            return {"error": "Schema too large. Reduce schema size."}
 
         # Load model lazily
         model, tokenizer = load_model()
 
-        prompt = build_prompt(user_query, schema)
+        prompt = build_prompt(query, schema)
 
-        inputs = tokenizer(prompt, return_tensors="pt").to(DEVICE)
+        inputs = tokenizer(
+            prompt,
+            return_tensors="pt",
+            truncation=True,
+            max_length=2048
+        ).to(DEVICE)
 
-        with torch.no_grad():
+        with torch.inference_mode():
             outputs = model.generate(
                 **inputs,
-                max_new_tokens=150,
+                max_new_tokens=80,        # 🔥 reduced for stability
                 temperature=0,
                 do_sample=False,
+                use_cache=True,
                 pad_token_id=tokenizer.eos_token_id
             )
 
-        generated = tokenizer.decode(outputs[0], skip_special_tokens=True)
+        generated = tokenizer.decode(
+            outputs[0],
+            skip_special_tokens=True
+        )
 
         # Extract SQL safely
         if "SELECT" in generated:
@@ -99,6 +112,7 @@ def handler(event):
         return {"sql": sql}
 
     except Exception as e:
+        print("❌ Error:", str(e))
         return {"error": str(e)}
 
 
