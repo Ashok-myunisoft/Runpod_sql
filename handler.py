@@ -6,11 +6,14 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 # =========================
 # ⚙️ CONFIG
 # =========================
-MODEL_NAME = "defog/sqlcoder-3b"   # ✅ smaller & faster
+MODEL_NAME = "NumbersStation/nsql-llama-2-7B"
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
-# Set cache dir
+# HuggingFace cache
 os.environ["HF_HOME"] = "/app/hf_cache"
+
+# 🔐 Get token from RunPod Secrets
+HF_TOKEN = os.environ.get("HF_TOKEN")
 
 # Global variables (lazy load)
 model = None
@@ -24,12 +27,16 @@ def load_model():
     global model, tokenizer
 
     if model is None or tokenizer is None:
-        print("🔄 Loading model... (first time only)")
+        print("🔄 Loading NSQL model...")
 
-        tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
+        tokenizer = AutoTokenizer.from_pretrained(
+            MODEL_NAME,
+            token=HF_TOKEN
+        )
 
         model = AutoModelForCausalLM.from_pretrained(
             MODEL_NAME,
+            token=HF_TOKEN,
             torch_dtype=torch.float16 if DEVICE == "cuda" else torch.float32
         ).to(DEVICE)
 
@@ -40,26 +47,13 @@ def load_model():
 
 
 # =========================
-# 🧠 PROMPT BUILDER
+# 🧠 PROMPT BUILDER (NSQL STYLE)
 # =========================
 def build_prompt(user_query, schema):
-    return f"""
-You are an expert PostgreSQL SQL generator.
+    return f"""{schema}
 
-### DATABASE SCHEMA:
-{schema}
-
-### INSTRUCTIONS:
-- ONLY generate SELECT queries
-- Use LIMIT 50
-- Use proper joins
-- Use lowercase
-
-### QUESTION:
-{user_query}
-
-### SQL:
-"""
+-- question: {user_query}
+SELECT"""
 
 
 # =========================
@@ -78,7 +72,7 @@ def handler(event):
         if not schema:
             return {"error": "Schema required"}
 
-        # 🔥 Load model lazily
+        # Load model lazily
         model, tokenizer = load_model()
 
         prompt = build_prompt(user_query, schema)
@@ -88,7 +82,7 @@ def handler(event):
         with torch.no_grad():
             outputs = model.generate(
                 **inputs,
-                max_new_tokens=200,
+                max_new_tokens=150,
                 temperature=0,
                 do_sample=False,
                 pad_token_id=tokenizer.eos_token_id
@@ -96,9 +90,11 @@ def handler(event):
 
         generated = tokenizer.decode(outputs[0], skip_special_tokens=True)
 
-        # Extract SQL
-        sql = generated.split("### SQL:")[-1].strip()
-        sql = sql.replace("```sql", "").replace("```", "").strip()
+        # Extract SQL safely
+        if "SELECT" in generated:
+            sql = "SELECT " + generated.split("SELECT", 1)[1].strip()
+        else:
+            sql = generated.strip()
 
         return {"sql": sql}
 
