@@ -42,25 +42,27 @@ def load_model():
 # =========================
 def build_prompt(query, schema):
     return f"""
-You are an expert PostgreSQL SQL generator.
+You are a PostgreSQL expert.
 
-Generate ONLY a valid SQL SELECT query.
+Given the database schema, generate a COMPLETE and CORRECT SQL query.
 
 Schema:
 {schema}
 
+Rules:
+- Only SELECT queries
+- Use correct JOIN conditions based on column names
+- Do NOT guess relationships
+- If unsure, use only available columns
+- Always return COMPLETE SQL
+- No incomplete joins
+- End query properly
+
 Question:
 {query}
 
-Rules:
-- Only SELECT queries
-- Use LIMIT 50
-- Use proper JOINs
-- No explanation
-
 SQL:
 """
-
 
 # =========================
 # HANDLER
@@ -93,7 +95,7 @@ def handler(event):
         with torch.inference_mode():
             outputs = model.generate(
                 **inputs,
-                max_new_tokens=120,
+                max_new_tokens=200,
                 temperature=0,
                 do_sample=False,
                 pad_token_id=tokenizer.eos_token_id
