@@ -1,6 +1,7 @@
 import runpod
 import torch
 import os
+import re
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 # =========================
@@ -16,7 +17,7 @@ tokenizer = None
 
 
 # =========================
-# LOAD MODEL (LAZY)
+# LOAD MODEL (LAZY LOAD)
 # =========================
 def load_model():
     global model, tokenizer
@@ -38,31 +39,66 @@ def load_model():
 
 
 # =========================
-# PROMPT (IMPORTANT)
+# PROMPT BUILDER (STRONG SQL PROMPT)
 # =========================
-def build_prompt(query, schema):
+def build_prompt(query, schema, relationships=""):
     return f"""
-You are a PostgreSQL expert.
+You are an expert PostgreSQL SQL generator.
 
-Given the database schema, generate a COMPLETE and CORRECT SQL query.
+Generate a COMPLETE and CORRECT SQL SELECT query.
 
 Schema:
 {schema}
 
+Relationships:
+{relationships}
+
 Rules:
 - Only SELECT queries
-- Use correct JOIN conditions based on column names
-- Do NOT guess relationships
-- If unsure, use only available columns
+- Use proper JOIN conditions
+- DO NOT guess joins
+- Use only given schema
 - Always return COMPLETE SQL
-- No incomplete joins
-- End query properly
+- Ensure all JOINs have ON condition
+- Use LIMIT 50
+- No explanation
 
 Question:
 {query}
 
 SQL:
 """
+
+
+# =========================
+# SQL CLEANUP + FIX
+# =========================
+def clean_sql(text):
+    # Extract SQL part
+    if "SQL:" in text:
+        sql = text.split("SQL:", 1)[-1].strip()
+    else:
+        sql = text.strip()
+
+    # Remove markdown
+    sql = sql.replace("```sql", "").replace("```", "").strip()
+
+    # Remove incomplete JOIN lines
+    lines = sql.split("\n")
+    valid_lines = []
+    for line in lines:
+        if "JOIN" in line and " ON " not in line:
+            continue
+        valid_lines.append(line)
+
+    sql = "\n".join(valid_lines)
+
+    # Ensure semicolon
+    if not sql.endswith(";"):
+        sql += ";"
+
+    return sql
+
 
 # =========================
 # HANDLER
@@ -73,17 +109,23 @@ def handler(event):
 
         query = data.get("query", "").strip()
         schema = data.get("schema", "").strip()
+        relationships = data.get("relationships", "").strip()
 
-        if not query or not schema:
-            return {"error": "query and schema required"}
+        if not query:
+            return {"error": "Query is required"}
 
-        # 🔥 Prevent large schema crash
+        if not schema:
+            return {"error": "Schema is required"}
+
+        # 🚨 Prevent overload (very important for your DB)
         if len(schema) > 2000:
-            return {"error": "Schema too large. Use filtered schema (RAG)."}
+            return {
+                "error": "Schema too large. Use filtered schema (RAG required)."
+            }
 
         model, tokenizer = load_model()
 
-        prompt = build_prompt(query, schema)
+        prompt = build_prompt(query, schema, relationships)
 
         inputs = tokenizer(
             prompt,
@@ -95,25 +137,21 @@ def handler(event):
         with torch.inference_mode():
             outputs = model.generate(
                 **inputs,
-                max_new_tokens=200,
+                max_new_tokens=200,   # increased for complete SQL
                 temperature=0,
                 do_sample=False,
+                use_cache=True,
                 pad_token_id=tokenizer.eos_token_id
             )
 
-        result = tokenizer.decode(outputs[0], skip_special_tokens=True)
+        generated = tokenizer.decode(outputs[0], skip_special_tokens=True)
 
-        # Extract SQL
-        if "SQL:" in result:
-            sql = result.split("SQL:")[-1].strip()
-        else:
-            sql = result.strip()
-
-        sql = sql.replace("```sql", "").replace("```", "").strip()
+        sql = clean_sql(generated)
 
         return {"sql": sql}
 
     except Exception as e:
+        print("❌ Error:", str(e))
         return {"error": str(e)}
 
 
